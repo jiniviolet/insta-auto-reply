@@ -1,0 +1,33 @@
+name: 인스타 댓글 자동 답글
+
+on:
+  schedule:
+    # 15분마다 실행 (공개 저장소 기준 / 비공개 저장소라면 "*/30 * * * *" 로 바꾸세요)
+    - cron: "*/15 * * * *"
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: "테스트 모드 (체크하면 답글을 실제로 달지 않고 목록만 보여줘요)"
+        type: boolean
+        default: true
+
+# 실행이 겹쳐서 답글이 두 번 달리는 걸 막아요
+concurrency:
+  group: insta-auto-reply
+  cancel-in-progress: false
+
+jobs:
+  reply:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: 새 댓글에 답글 달기
+        env:
+          IG_ACCESS_TOKEN: ${{ secrets.IG_ACCESS_TOKEN }}
+          DRY_RUN: ${{ inputs.dry_run || 'false' }}
+          MAX_COMMENT_AGE_HOURS: "48"
+          POSTS_TO_CHECK: "10"
+          MAX_REPLIES_PER_RUN: "20"
+        run: python3 insta_auto_reply.py
