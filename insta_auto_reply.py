@@ -36,6 +36,14 @@ MAX_COMMENT_AGE_HOURS = env_int("MAX_COMMENT_AGE_HOURS", 48)  # 이 시간보다
 POSTS_TO_CHECK = env_int("POSTS_TO_CHECK", 10)                # 최근 게시물 몇 개를 확인할지
 MAX_REPLIES_PER_RUN = env_int("MAX_REPLIES_PER_RUN", 20)      # 한 번 실행에 최대 답글 수
 REPLIES_FILE = os.environ.get("REPLIES_FILE", "replies.txt")
+HEART_REPLIES_FILE = os.environ.get("HEART_REPLIES_FILE", "heart_replies.txt")
+KEYWORD_REPLIES_FILE = os.environ.get("KEYWORD_REPLIES_FILE", "keyword_replies.txt")
+SKIP_KEYWORDS_FILE = os.environ.get("SKIP_KEYWORDS_FILE", "skip_keywords.txt")
+
+# 하트 이모지 (색깔별 하트 포함)
+HEARTS = set("❤♥❣💓💔💕💖💗💘💙💚💛💜💝💞💟🖤🤍🤎🧡🩷🩵🩶")
+# ❤️, ❤️‍🔥 처럼 하트에 붙는 보조 문자
+HEART_EXTRAS = set("\ufe0f\u200d🔥🩹")
 IG_USER_ID = os.environ.get("IG_USER_ID", "").strip()
 
 if TOKEN.startswith("IG"):
@@ -106,15 +114,56 @@ def parse_time(value):
     return datetime.strptime(value, "%Y-%m-%dT%H:%M:%S%z")
 
 
-def load_replies(path):
+def load_replies(path, required=True):
     if not os.path.exists(path):
-        sys.exit(f"❌ 답글 문구 파일({path})이 없어요.")
+        if required:
+            sys.exit(f"❌ 답글 문구 파일({path})이 없어요.")
+        return []
     with open(path, encoding="utf-8") as f:
         lines = [line.strip() for line in f]
     replies = [line for line in lines if line and not line.startswith("#")]
-    if not replies:
+    if not replies and required:
         sys.exit(f"❌ {path} 에 답글 문구가 하나도 없어요. 한 줄에 하나씩 적어주세요.")
     return replies
+
+
+def load_keyword_rules(path):
+    """
+    keyword_replies.txt 형식:
+        [예뻐, 이뻐]        <- 대괄호 안에 키워드 (쉼표로 구분)
+        헤헿 고마워요☺️      <- 그 아래 줄들이 답글 문구
+        칭찬 감동이에용🥹
+    """
+    rules = []
+    if not os.path.exists(path):
+        return rules
+    with open(path, encoding="utf-8") as f:
+        for raw in f:
+            line = raw.strip()
+            if not line or line.startswith("#"):
+                continue
+            if line.startswith("[") and line.endswith("]"):
+                keywords = [k.strip().lower() for k in line[1:-1].split(",") if k.strip()]
+                rules.append((keywords, []))
+            elif rules:
+                rules[-1][1].append(line)
+    return [(k, r) for k, r in rules if k and r]
+
+
+def match_keyword_rule(text, rules):
+    t = (text or "").lower()
+    for keywords, rule_replies in rules:
+        if any(k in t for k in keywords):
+            return rule_replies
+    return None
+
+
+def is_hearts_only(text):
+    """댓글이 하트 이모지로만 이루어졌는지 확인 (띄어쓰기는 무시)"""
+    chars = "".join((text or "").split())
+    if not chars:
+        return False
+    return any(c in HEARTS for c in chars) and all(c in HEARTS or c in HEART_EXTRAS for c in chars)
 
 
 def pick_reply(replies, last):
@@ -130,6 +179,9 @@ def main():
         sys.exit("❌ IG_USER_ID 가 비어 있어요. GitHub Secrets 에 인스타 계정 ID(1784…로 시작하는 숫자)를 넣어주세요.")
 
     replies = load_replies(REPLIES_FILE)
+    heart_replies = load_replies(HEART_REPLIES_FILE, required=False)
+    keyword_rules = load_keyword_rules(KEYWORD_REPLIES_FILE)
+    skip_keywords = [k.lower() for k in load_replies(SKIP_KEYWORDS_FILE, required=False)]
 
     me = api("GET", ACCOUNT, {"fields": ACCOUNT_FIELDS}, "내 계정 정보")
     my_username = (me.get("username") or "").lower()
@@ -145,6 +197,7 @@ def main():
 
     cutoff = datetime.now(timezone.utc) - timedelta(hours=MAX_COMMENT_AGE_HOURS)
     targets = []
+    skipped = 0
 
     for media in media_list:
         comments = get_all(
@@ -164,7 +217,14 @@ def main():
             }
             if my_username in reply_users:
                 continue  # 이미 답글 단 댓글은 건너뜀
+            text_lower = (c.get("text") or "").lower()
+            if any(k in text_lower for k in skip_keywords):
+                skipped += 1
+                continue  # 질문(?) 등 직접 답할 댓글은 건너뜀
             targets.append(c)
+
+    if skipped:
+        print(f"🙋 직접 답할 댓글(건너뛰기 키워드 포함) {skipped}개는 답글을 달지 않았어요.")
 
     targets.sort(key=lambda c: c.get("timestamp", ""))
     if len(targets) > MAX_REPLIES_PER_RUN:
@@ -177,7 +237,12 @@ def main():
 
     done, failed, last = 0, 0, None
     for i, c in enumerate(targets):
-        message = pick_reply(replies, last)
+        text = c.get("text")
+        if heart_replies and is_hearts_only(text):
+            pool = heart_replies  # 하트만 있는 댓글
+        else:
+            pool = match_keyword_rule(text, keyword_rules) or replies  # 키워드 댓글, 아니면 기본
+        message = pick_reply(pool, last)
         preview = (c.get("text") or "").replace("\n", " ")[:40]
         if DRY_RUN:
             print(f"  🧪 @{c.get('username')}: \"{preview}\"  →  {message}")
