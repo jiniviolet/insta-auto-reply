@@ -1,0 +1,192 @@
+#!/usr/bin/env python3
+"""
+인스타그램 댓글 자동 답글 봇 (무료 / GitHub Actions용)
+
+- 최근 게시물에 새로 달린 댓글을 찾아서
+- replies.txt 에 적어둔 문구 중 하나를 골라 답글로 달아줍니다.
+- 이미 내가 답글을 단 댓글, 내가 직접 쓴 댓글은 건너뜁니다.
+
+외부 라이브러리 없이 파이썬 기본 기능만 사용합니다.
+"""
+
+import json
+import os
+import random
+import sys
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+from datetime import datetime, timedelta, timezone
+
+BASE_URL = "https://graph.instagram.com"
+
+
+def env_int(name, default):
+    try:
+        return int(os.environ.get(name, "") or default)
+    except ValueError:
+        return default
+
+
+TOKEN = os.environ.get("IG_ACCESS_TOKEN", "").strip()
+DRY_RUN = os.environ.get("DRY_RUN", "false").strip().lower() in ("1", "true", "yes")
+MAX_COMMENT_AGE_HOURS = env_int("MAX_COMMENT_AGE_HOURS", 48)  # 이 시간보다 오래된 댓글은 무시
+POSTS_TO_CHECK = env_int("POSTS_TO_CHECK", 10)                # 최근 게시물 몇 개를 확인할지
+MAX_REPLIES_PER_RUN = env_int("MAX_REPLIES_PER_RUN", 20)      # 한 번 실행에 최대 답글 수
+REPLIES_FILE = os.environ.get("REPLIES_FILE", "replies.txt")
+
+
+class ApiError(Exception):
+    pass
+
+
+def api(method, path, params=None, label=None):
+    """인스타그램 API 호출. 오류 메시지에 토큰이 찍히지 않도록 label 만 표시합니다."""
+    label = label or path
+    if path.startswith("http"):
+        # 페이지 넘김(next) 주소에는 토큰이 이미 들어 있음
+        url, data = path, None
+    else:
+        query = dict(params or {})
+        query["access_token"] = TOKEN
+        encoded = urllib.parse.urlencode(query)
+        url = f"{BASE_URL}/{path.lstrip('/')}"
+        if method == "GET":
+            url, data = f"{url}?{encoded}", None
+        else:
+            data = encoded.encode()
+
+    req = urllib.request.Request(url, data=data, method=method)
+    for attempt in range(3):
+        try:
+            with urllib.request.urlopen(req, timeout=30) as resp:
+                return json.load(resp)
+        except urllib.error.HTTPError as e:
+            body = e.read().decode("utf-8", errors="replace")
+            if e.code >= 500 and attempt < 2:
+                time.sleep(3 * (attempt + 1))
+                continue
+            raise ApiError(f"[{label}] HTTP {e.code}: {body}") from None
+        except urllib.error.URLError as e:
+            if attempt < 2:
+                time.sleep(3 * (attempt + 1))
+                continue
+            raise ApiError(f"[{label}] 연결 실패: {e.reason}") from None
+
+
+def get_all(path, params, label, max_pages=10):
+    """페이지가 여러 개인 결과를 모두 가져옵니다."""
+    items = []
+    result = api("GET", path, params, label)
+    for _ in range(max_pages):
+        items.extend(result.get("data", []))
+        next_url = result.get("paging", {}).get("next")
+        if not next_url:
+            break
+        result = api("GET", next_url, label=f"{label} (다음 페이지)")
+    return items
+
+
+def parse_time(value):
+    # 예: 2026-12-14T10:00:00+0000
+    return datetime.strptime(value, "%Y-%m-%dT%H:%M:%S%z")
+
+
+def load_replies(path):
+    if not os.path.exists(path):
+        sys.exit(f"❌ 답글 문구 파일({path})이 없어요.")
+    with open(path, encoding="utf-8") as f:
+        lines = [line.strip() for line in f]
+    replies = [line for line in lines if line and not line.startswith("#")]
+    if not replies:
+        sys.exit(f"❌ {path} 에 답글 문구가 하나도 없어요. 한 줄에 하나씩 적어주세요.")
+    return replies
+
+
+def pick_reply(replies, last):
+    choices = [r for r in replies if r != last] or replies
+    return random.choice(choices)
+
+
+def main():
+    if not TOKEN:
+        sys.exit("❌ IG_ACCESS_TOKEN 이 비어 있어요. GitHub Secrets 에 토큰을 넣었는지 확인해주세요.")
+
+    replies = load_replies(REPLIES_FILE)
+
+    me = api("GET", "me", {"fields": "user_id,username"}, "내 계정 정보")
+    my_username = (me.get("username") or "").lower()
+    print(f"👤 계정: @{me.get('username')}  |  모드: {'테스트(실제로 안 달아요)' if DRY_RUN else '실제 답글'}")
+
+    media_result = api(
+        "GET", "me/media",
+        {"fields": "id,timestamp,permalink", "limit": POSTS_TO_CHECK},
+        "최근 게시물",
+    )
+    media_list = media_result.get("data", [])[:POSTS_TO_CHECK]
+    print(f"📷 최근 게시물 {len(media_list)}개 확인 (댓글은 최근 {MAX_COMMENT_AGE_HOURS}시간 것만)")
+
+    cutoff = datetime.now(timezone.utc) - timedelta(hours=MAX_COMMENT_AGE_HOURS)
+    targets = []
+
+    for media in media_list:
+        comments = get_all(
+            f"{media['id']}/comments",
+            {"fields": "id,text,username,timestamp,replies{username}", "limit": 50},
+            "댓글 목록",
+        )
+        for c in comments:
+            username = (c.get("username") or "").lower()
+            if not c.get("id") or username == my_username:
+                continue  # 내가 쓴 댓글은 건너뜀
+            if "timestamp" in c and parse_time(c["timestamp"]) < cutoff:
+                continue  # 너무 오래된 댓글은 건너뜀
+            reply_users = {
+                (r.get("username") or "").lower()
+                for r in (c.get("replies") or {}).get("data", [])
+            }
+            if my_username in reply_users:
+                continue  # 이미 답글 단 댓글은 건너뜀
+            targets.append(c)
+
+    targets.sort(key=lambda c: c.get("timestamp", ""))
+    if len(targets) > MAX_REPLIES_PER_RUN:
+        print(f"⚠️ 답글 대상 {len(targets)}개 중 {MAX_REPLIES_PER_RUN}개만 이번에 달고, 나머지는 다음 실행 때 달아요.")
+        targets = targets[:MAX_REPLIES_PER_RUN]
+
+    if not targets:
+        print("✅ 새로 답글 달 댓글이 없어요.")
+        return
+
+    done, failed, last = 0, 0, None
+    for i, c in enumerate(targets):
+        message = pick_reply(replies, last)
+        preview = (c.get("text") or "").replace("\n", " ")[:40]
+        if DRY_RUN:
+            print(f"  🧪 @{c.get('username')}: \"{preview}\"  →  {message}")
+            done += 1
+        else:
+            try:
+                api("POST", f"{c['id']}/replies", {"message": message}, "답글 달기")
+                print(f"  💬 @{c.get('username')}: \"{preview}\"  →  {message}")
+                done += 1
+            except ApiError as e:
+                print(f"  ⚠️ @{c.get('username')} 답글 실패: {e}")
+                failed += 1
+            if i < len(targets) - 1:
+                time.sleep(random.uniform(3, 8))  # 스팸처럼 보이지 않게 간격 두기
+        last = message
+
+    print(f"\n🎉 완료: {done}개 {'(테스트)' if DRY_RUN else '답글 달림'}" + (f", 실패 {failed}개" if failed else ""))
+    if failed and not done:
+        sys.exit(1)
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except ApiError as e:
+        print(f"❌ 인스타그램 API 오류: {e}")
+        print("   토큰이 만료됐거나 권한이 부족할 수 있어요. README 의 '문제 해결'을 확인해주세요.")
+        sys.exit(1)
