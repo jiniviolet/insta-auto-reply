@@ -6,6 +6,10 @@
 - replies.txt 에 적어둔 문구 중 하나를 골라 답글로 달아줍니다.
 - 이미 내가 답글을 단 댓글, 내가 직접 쓴 댓글은 건너뜁니다.
 
+토큰 종류는 자동으로 구분합니다.
+- EAA... 로 시작 (통합 로그인 / 시스템 사용자 토큰): graph.facebook.com 사용, IG_USER_ID 필요
+- IG... 로 시작 (Instagram 로그인 토큰): graph.instagram.com 사용
+
 외부 라이브러리 없이 파이썬 기본 기능만 사용합니다.
 """
 
@@ -18,9 +22,6 @@ import urllib.error
 import urllib.parse
 import urllib.request
 from datetime import datetime, timedelta, timezone
-
-BASE_URL = "https://graph.instagram.com"
-
 
 def env_int(name, default):
     try:
@@ -35,6 +36,18 @@ MAX_COMMENT_AGE_HOURS = env_int("MAX_COMMENT_AGE_HOURS", 48)  # 이 시간보다
 POSTS_TO_CHECK = env_int("POSTS_TO_CHECK", 10)                # 최근 게시물 몇 개를 확인할지
 MAX_REPLIES_PER_RUN = env_int("MAX_REPLIES_PER_RUN", 20)      # 한 번 실행에 최대 답글 수
 REPLIES_FILE = os.environ.get("REPLIES_FILE", "replies.txt")
+IG_USER_ID = os.environ.get("IG_USER_ID", "").strip()
+
+if TOKEN.startswith("IG"):
+    # Instagram 로그인 토큰
+    BASE_URL = "https://graph.instagram.com"
+    ACCOUNT = "me"
+    ACCOUNT_FIELDS = "user_id,username"
+else:
+    # 통합 로그인(Facebook) 토큰 - 인스타 계정 ID 로 호출
+    BASE_URL = "https://graph.facebook.com"
+    ACCOUNT = IG_USER_ID
+    ACCOUNT_FIELDS = "id,username"
 
 
 class ApiError(Exception):
@@ -113,14 +126,17 @@ def main():
     if not TOKEN:
         sys.exit("❌ IG_ACCESS_TOKEN 이 비어 있어요. GitHub Secrets 에 토큰을 넣었는지 확인해주세요.")
 
+    if not ACCOUNT:
+        sys.exit("❌ IG_USER_ID 가 비어 있어요. GitHub Secrets 에 인스타 계정 ID(1784…로 시작하는 숫자)를 넣어주세요.")
+
     replies = load_replies(REPLIES_FILE)
 
-    me = api("GET", "me", {"fields": "user_id,username"}, "내 계정 정보")
+    me = api("GET", ACCOUNT, {"fields": ACCOUNT_FIELDS}, "내 계정 정보")
     my_username = (me.get("username") or "").lower()
     print(f"👤 계정: @{me.get('username')}  |  모드: {'테스트(실제로 안 달아요)' if DRY_RUN else '실제 답글'}")
 
     media_result = api(
-        "GET", "me/media",
+        "GET", f"{ACCOUNT}/media",
         {"fields": "id,timestamp,permalink", "limit": POSTS_TO_CHECK},
         "최근 게시물",
     )
